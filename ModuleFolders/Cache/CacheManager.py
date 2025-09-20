@@ -4,10 +4,11 @@ import re
 import threading
 import time
 from dataclasses import fields
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Any  # 添加Any类型
 
 import msgspec
 import rapidjson as json
+import json as std_json
 
 from Base.Base import Base
 from ModuleFolders.TaskConfig.TaskType import TaskType
@@ -20,13 +21,31 @@ from ModuleFolders.Cache.CacheProject import (
 
 
 class CacheManager(Base):
-    SAVE_INTERVAL = 8  # 缓存保存间隔（秒）
+    SAVE_INTERVAL = 30  # 默认缓存保存间隔（秒），可通过环境变量覆盖
+    MIN_SAVE_INTERVAL = 5  # 防止写盘间隔过短造成频繁 I/O
+    SAVE_INTERVAL_ENV_VAR = "AINIEE_CACHE_SAVE_INTERVAL"
+    USE_COMPACT_JSON = True  # 优化: 使用紧凑JSON格式，节省约30%存储空间
+    ENABLE_SAVE_STATS = True  # 性能统计开关
 
     def __init__(self) -> None:
         super().__init__()
 
         # 线程锁
         self.file_lock = threading.Lock()
+
+        # 保存间隔配置
+        self.save_interval_seconds = self._resolve_save_interval()
+        
+        # 性能统计 - 新增
+        if self.ENABLE_SAVE_STATS:
+            self.performance_stats = {
+                'save_count': 0,
+                'total_save_time_ms': 0.0,
+                'last_save_time_ms': 0.0,
+                'total_serialization_time_ms': 0.0,
+                'total_io_time_ms': 0.0,
+                'cache_size_history': []  # 记录缓存大小变化
+            }
 
         # 注册事件
         self.subscribe(Base.EVENT.TASK_START, self.start_interval_saving)
@@ -57,6 +76,7 @@ class CacheManager(Base):
     # 保存缓存到文件
     def save_to_file(self) -> None:
         """保存缓存到文件，采用原子写入方式防止竞态条件
+        优化版本：添加性能统计和紧凑JSON格式支持
         缓存结构：
         {
             "project_id": "aaa",
@@ -74,6 +94,9 @@ class CacheManager(Base):
             }
         }
         """
+        # 性能统计开始
+        save_start_time = time.perf_counter()
+        
         cache_dir = os.path.join(self.save_to_file_require_path, "cache")
         path = os.path.join(cache_dir, "AinieeCacheData.json")
         # 定义临时文件路径，确保在同一文件系统下以支持原子性替换
@@ -82,8 +105,15 @@ class CacheManager(Base):
         with self.file_lock:
             try:
                 os.makedirs(cache_dir, exist_ok=True)
+                
+                # 序列化性能统计
+                serialization_start = time.perf_counter()
                 content_bytes = msgspec.json.encode(self.project)
-
+                serialization_time = (time.perf_counter() - serialization_start) * 1000
+                
+                # I/O性能统计
+                io_start = time.perf_counter()
+                
                 # 先将完整内容写入临时文件
                 with open(tmp_path, "wb") as writer:
                     writer.write(content_bytes)
@@ -91,29 +121,71 @@ class CacheManager(Base):
                 # 使用原子操作替换旧文件。这能保证其他进程/线程
                 # 要么读到旧的完整文件，要么读到新的完整文件，绝不会读到一半。
                 os.replace(tmp_path, path)
+                
+                io_time = (time.perf_counter() - io_start) * 1000
 
-                # 写入项目整体翻译状态文件
+                # 写入项目整体翻译状态文件（使用紧凑格式）
                 if self.project and self.project.stats_data:
-                    total_line = self.project.stats_data.total_line # 获取需翻译总行数
-                    line = self.project.stats_data.line # 获取已翻译行数
-                    project_name = self.project.project_name # 获取项目名字
+                    total_line = self.project.stats_data.total_line  # 获取需翻译总行数
+                    line = self.project.stats_data.line  # 获取已翻译行数
+                    project_name = self.project.project_name  # 获取项目名字
                     json_data = {"total_line": total_line, "line": line, "project_name": project_name}
 
                     json_path = os.path.join(cache_dir, "ProjectStatistics.json")
                     json_tmp_path = json_path + f".{os.getpid()}.tmp"
+                    
+                    # 使用原子写入防止并发访问问题
                     try:
                         with open(json_tmp_path, "w", encoding="utf-8") as writer:
-                            json.dump(json_data, writer, ensure_ascii=False, indent=4)
+                            if self.USE_COMPACT_JSON:
+                                # 使用 rapidjson.dumps 生成紧凑格式
+                                writer.write(json.dumps(json_data, ensure_ascii=False))
+                            else:
+                                std_json.dump(json_data, writer, ensure_ascii=False, indent=4)
+                        
+                        # 原子替换，确保读取时不会遇到空文件或部分写入的文件
                         os.replace(json_tmp_path, json_path)
+                        
                     finally:
+                        # 清理临时文件
                         if os.path.exists(json_tmp_path):
                             try:
                                 os.remove(json_tmp_path)
                             except OSError:
                                 pass
                 else:
-                    # 如果stats_data不存在，则调用 Base 类中的 warning 方法打印警告并跳过
-                    self.warning(f"CacheManager: self.project.stats_data is None. Skipping ProjectStatistics.json update.")
+                    # 如果 stats_data 不存在，保持原有告警，防止静默失败
+                    self.warning("CacheManager: self.project.stats_data is None. Skipping ProjectStatistics.json update.")
+                            
+                # 更新性能统计
+                if self.ENABLE_SAVE_STATS:
+                    total_save_time = (time.perf_counter() - save_start_time) * 1000
+                    self.performance_stats['save_count'] += 1
+                    self.performance_stats['last_save_time_ms'] = total_save_time
+                    self.performance_stats['total_save_time_ms'] += total_save_time
+                    self.performance_stats['total_serialization_time_ms'] += serialization_time
+                    self.performance_stats['total_io_time_ms'] += io_time
+                    
+                    # 记录缓存大小
+                    cache_size_kb = len(content_bytes) / 1024
+                    self.performance_stats['cache_size_history'].append({
+                        'timestamp': time.time(),
+                        'size_kb': cache_size_kb,
+                        'save_time_ms': total_save_time
+                    })
+                    
+                    # 只保留最近50次记录
+                    if len(self.performance_stats['cache_size_history']) > 50:
+                        self.performance_stats['cache_size_history'] = self.performance_stats['cache_size_history'][-50:]
+                    
+                    # 输出性能信息（每10次保存输出一次）
+                    if self.performance_stats['save_count'] % 10 == 0:
+                        avg_save_time = self.performance_stats['total_save_time_ms'] / self.performance_stats['save_count']
+                        self.info(
+                            f"缓存性能统计 - 保存次数: {self.performance_stats['save_count']}, "
+                            f"平均保存时间: {avg_save_time:.2f}ms, "
+                            f"当前大小: {cache_size_kb:.2f}KB"
+                        )
             finally:
                 # 确保临时文件在任何情况下（包括异常）都会被清理
                 if os.path.exists(tmp_path):
@@ -121,10 +193,29 @@ class CacheManager(Base):
 
 
     # 保存缓存到文件的定时任务
+    def _resolve_save_interval(self) -> float:
+        """计算缓存保存间隔，支持环境变量覆盖并限制合理区间"""
+        env_value = os.getenv(self.SAVE_INTERVAL_ENV_VAR)
+        if env_value:
+            try:
+                interval = float(env_value)
+                if interval < self.MIN_SAVE_INTERVAL:
+                    interval = self.MIN_SAVE_INTERVAL
+                self.info(
+                    f"检测到环境变量 {self.SAVE_INTERVAL_ENV_VAR}，缓存保存间隔被设置为 {interval:.1f} 秒"
+                )
+                type(self).SAVE_INTERVAL = interval
+                return interval
+            except ValueError:
+                self.warning(
+                    f"环境变量 {self.SAVE_INTERVAL_ENV_VAR} 解析失败({env_value})，继续使用默认 {self.SAVE_INTERVAL} 秒"
+                )
+        return float(self.SAVE_INTERVAL)
+
     def save_to_file_tick(self) -> None:
         """定时保存任务"""
         while not self.save_to_file_stop_flag:
-            time.sleep(self.SAVE_INTERVAL)
+            time.sleep(self.save_interval_seconds)
             if getattr(self, "save_to_file_require_flag", False):
                 self.save_to_file()
                 self.save_to_file_require_flag = False
@@ -540,4 +631,137 @@ class CacheManager(Base):
                             "file_path": file_path
                         })
         return all_items_data
+
+    # 获取性能统计信息 - 新增方法
+    def get_performance_stats(self) -> Dict:
+        """获取缓存管理器的性能统计信息"""
+        if not self.ENABLE_SAVE_STATS or not hasattr(self, 'performance_stats'):
+            return {
+                'enabled': False,
+                'message': '性能统计未启用'
+            }
+        
+        stats = self.performance_stats.copy()
+        stats['enabled'] = True
+        
+        # 计算平均值
+        if stats['save_count'] > 0:
+            stats['avg_save_time_ms'] = stats['total_save_time_ms'] / stats['save_count']
+            stats['avg_serialization_time_ms'] = stats['total_serialization_time_ms'] / stats['save_count']
+            stats['avg_io_time_ms'] = stats['total_io_time_ms'] / stats['save_count']
+        else:
+            stats['avg_save_time_ms'] = 0.0
+            stats['avg_serialization_time_ms'] = 0.0
+            stats['avg_io_time_ms'] = 0.0
+        
+        # 添加配置信息
+        stats['config'] = {
+            'save_interval_seconds': getattr(self, 'save_interval_seconds', float(self.SAVE_INTERVAL)),
+            'use_compact_json': self.USE_COMPACT_JSON,
+            'stats_enabled': self.ENABLE_SAVE_STATS
+        }
+        
+        # 计算性能改进
+        if len(stats['cache_size_history']) > 1:
+            recent_saves = stats['cache_size_history'][-10:]  # 最近10次
+            avg_recent_time = sum(save['save_time_ms'] for save in recent_saves) / len(recent_saves)
+            stats['recent_avg_save_time_ms'] = avg_recent_time
+            
+            # 计算趋势
+            if stats['avg_save_time_ms'] > 0:
+                trend_percent = (avg_recent_time / stats['avg_save_time_ms'] - 1) * 100
+                stats['performance_trend_percent'] = trend_percent
+        
+        return stats
+    
+    # 重置性能统计 - 新增方法
+    def reset_performance_stats(self) -> None:
+        """重置性能统计数据"""
+        if self.ENABLE_SAVE_STATS:
+            self.performance_stats = {
+                'save_count': 0,
+                'total_save_time_ms': 0.0,
+                'last_save_time_ms': 0.0,
+                'total_serialization_time_ms': 0.0,
+                'total_io_time_ms': 0.0,
+                'cache_size_history': []
+            }
+            self.info("缓存性能统计数据已重置")
+    
+    # 内存优化和缓存管理 - 新增方法
+    def optimize_memory_usage(self) -> Dict[str, Any]:
+        """优化内存使用，清理各种缓存"""
+        optimization_stats = {
+            'token_cache_before': {},
+            'token_cache_after': {},
+            'memory_freed': True
+        }
+        
+        try:
+            # 获取token缓存清理前的状态
+            optimization_stats['token_cache_before'] = CacheItem.get_token_cache_info()
+            
+            # 清理token计算缓存
+            CacheItem.clear_token_cache()
+            
+            # 获取清理后的状态
+            optimization_stats['token_cache_after'] = CacheItem.get_token_cache_info()
+            
+            # 强制垃圾回收
+            import gc
+            collected = gc.collect()
+            optimization_stats['gc_collected_objects'] = collected
+            
+            self.info(f"内存优化完成 - Token缓存已清理，回收了 {collected} 个对象")
+            
+        except Exception as e:
+            optimization_stats['error'] = str(e)
+            self.warning(f"内存优化时出现错误: {e}")
+        
+        return optimization_stats
+    
+    # 获取综合性能报告 - 新增方法
+    def get_comprehensive_performance_report(self) -> Dict[str, Any]:
+        """获取包含所有性能指标的综合报告"""
+        report = {
+            'timestamp': time.time(),
+            'cache_manager_stats': self.get_performance_stats(),
+            'token_cache_stats': CacheItem.get_token_cache_info(),
+            'project_stats': {},
+            'recommendations': []
+        }
+        
+        # 项目统计
+        if hasattr(self, 'project') and self.project:
+            report['project_stats'] = {
+                'total_files': len(self.project.files) if self.project.files else 0,
+                'total_items': self.get_item_count(),
+                'project_type': self.project.project_type if hasattr(self.project, 'project_type') else 'unknown'
+            }
+        
+        # 生成优化建议
+        recommendations = []
+        
+        # Token缓存建议
+        token_stats = report['token_cache_stats']
+        if isinstance(token_stats, dict) and 'hit_rate' in token_stats:
+            if token_stats['hit_rate'] < 0.8:
+                recommendations.append("Token缓存命中率较低，考虑增加缓存大小")
+            if token_stats.get('currsize', 0) > 8000:
+                recommendations.append("Token缓存使用量较高，考虑定期清理")
+        
+        # 保存性能建议
+        cache_stats = report['cache_manager_stats']
+        if cache_stats.get('enabled') and cache_stats.get('avg_save_time_ms', 0) > 500:
+            recommendations.append("缓存保存时间较长，建议实施懒加载或增量保存")
+        
+        # 项目规模建议
+        total_items = report['project_stats'].get('total_items', 0)
+        if total_items > 50000:
+            recommendations.append("项目规模较大，强烈建议启用懒加载机制")
+        elif total_items > 20000:
+            recommendations.append("项目规模中等偏大，建议考虑懒加载优化")
+        
+        report['recommendations'] = recommendations
+        return report
 

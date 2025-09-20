@@ -278,7 +278,7 @@ class TaskExecutor(Base):
                     future.add_done_callback(self.task_done_callback)  # 为future对象添加一个回调函数，当任务完成时会被调用，更新数据
 
         # 等待可能存在的缓存文件写入请求处理完毕
-        time.sleep(CacheManager.SAVE_INTERVAL)
+        time.sleep(self.cache_manager.save_interval_seconds)
 
         # 触发插件事件
         self.plugin_manager.broadcast_event("postprocess_text", self.config, self.cache_manager.project)
@@ -459,7 +459,7 @@ class TaskExecutor(Base):
                     future.add_done_callback(self.task_done_callback)  # 为future对象添加一个回调函数，当任务完成时会被调用，更新数据
 
         # 等待可能存在的缓存文件写入请求处理完毕
-        time.sleep(CacheManager.SAVE_INTERVAL)
+        time.sleep(self.cache_manager.save_interval_seconds)
 
         # 输出配置包
         output_config = {

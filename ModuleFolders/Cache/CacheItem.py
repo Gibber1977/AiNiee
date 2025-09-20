@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from functools import cache
+from functools import lru_cache  # 优化: 使用lru_cache替代cache，限制内存占用
 from typing import Any
 
 import tiktoken
@@ -57,9 +57,16 @@ class CacheItem(ThreadSafeCache, ExtraMixin):
         return self.get_token_count(self.source_text)
 
     @classmethod
-    @cache
+    @lru_cache(maxsize=10000)  # 优化: 限制缓存大小为10000个条目，防止内存无限增长
     def get_token_count(cls, text) -> int:
-        return len(tiktoken.get_encoding("cl100k_base").encode(text))
+        """计算文本的token数量，使用LRU缓存优化性能"""
+        if not text or not text.strip():
+            return 0
+        try:
+            return len(tiktoken.get_encoding("cl100k_base").encode(text))
+        except Exception:
+            # 降级处理：如果tiktoken失败，使用简单估算
+            return len(text) // 4  # 粗略估算：每4个字符约等于1个token
 
     def get_lang_code(self, default_lang=None):
         """获取语言代码，可选择使用默认值"""
@@ -69,3 +76,23 @@ class CacheItem(ThreadSafeCache, ExtraMixin):
 
     def _extra(self) -> dict[str, Any]:
         return self.extra
+    
+    @classmethod
+    def clear_token_cache(cls) -> None:
+        """清空token计算缓存，释放内存"""
+        if hasattr(cls.get_token_count, 'cache_clear'):
+            cls.get_token_count.cache_clear()
+    
+    @classmethod
+    def get_token_cache_info(cls) -> dict:
+        """获取token缓存统计信息"""
+        if hasattr(cls.get_token_count, 'cache_info'):
+            cache_info = cls.get_token_count.cache_info()
+            return {
+                'hits': cache_info.hits,
+                'misses': cache_info.misses,
+                'maxsize': cache_info.maxsize,
+                'currsize': cache_info.currsize,
+                'hit_rate': cache_info.hits / (cache_info.hits + cache_info.misses) if cache_info.hits + cache_info.misses > 0 else 0.0
+            }
+        return {'error': 'Cache info not available'}
