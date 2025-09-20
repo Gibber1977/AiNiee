@@ -713,7 +713,7 @@ class EditViewPage(Base,QFrame):
                             time.sleep(retry_delay)
                             continue
                         else:
-                            print(f"[WARNING] ProjectStatistics.json文件为空，跳过继续检查")
+                            self.warning("ProjectStatistics.json文件为空，跳过继续检查")
                             return False
                     
                     # 安全读取JSON文件
@@ -724,7 +724,7 @@ class EditViewPage(Base,QFrame):
                                 time.sleep(retry_delay)
                                 continue
                             else:
-                                print(f"[WARNING] ProjectStatistics.json内容为空")
+                                self.warning("ProjectStatistics.json内容为空")
                                 return False
                         
                         data = json.loads(content)
@@ -732,15 +732,15 @@ class EditViewPage(Base,QFrame):
                         
                 except (json.JSONDecodeError, OSError, IOError) as e:
                     if attempt < max_retries - 1:
-                        print(f"[WARNING] 读取ProjectStatistics.json失败(尝试{attempt+1}/{max_retries}): {e}")
+                        self.warning(f"读取ProjectStatistics.json失败(尝试{attempt+1}/{max_retries}): {e}")
                         time.sleep(retry_delay)
                         retry_delay *= 2  # 指数退避
                         continue
                     else:
-                        print(f"[ERROR] 读取ProjectStatistics.json最终失败: {e}")
+                        self.error(f"读取ProjectStatistics.json最终失败: {e}")
                         return False
                 except Exception as e:
-                    print(f"[ERROR] 读取ProjectStatistics.json时发生未知错误: {e}")
+                    self.error(f"读取ProjectStatistics.json时发生未知错误: {e}")
                     return False
             
             # 获取数据

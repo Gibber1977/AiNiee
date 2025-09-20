@@ -450,6 +450,12 @@ class TxtWriter(BaseBilingualWriter, BaseTranslatedWriter):
 2. Reader/Writer 只用关心如何读取/修改 `content`，而具体怎么从文件中读取 `content` 还是把 `content` 写入到文件则由Accessor负责
 3. 参考`DocxReader` 和 `DocxWriter` 读取和写入都用到了 `DocxAccessor` 的 `read_content` 方法
 
+### EPUBAccessor 使用提示
+- 访问器会优先按照标准 `META-INF/container.xml` → `*.opf` → HTML/XHTML 扫描顺序解析章节，兼容部分非标准 EPUB 结构。
+- 读取失败时通过日志记录详细异常（`logger.exception`），方便定位压缩包损坏或编码问题。
+- 返回值格式保持 `(item_id, filename, content)`，供缓存层按照原有逻辑接入。
+- 建议在处理大量 EPUB 时配合 `Tools/dataset_stress_test.py` 的回退验证场景，确认内容解析完整性。
+
 ## FileConverter介绍（可选）
 
 1. Converter主要是把难以直接读写的文件格式转换成易读写中间格式。
